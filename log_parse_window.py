@@ -14,11 +14,11 @@ import csv
 import os
 import re
 
-# 英文月份缩写映射，完全规避系统locale影响
 MONTH_MAP = {
     "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
     "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12
 }
+
 TIME_PATTERN = re.compile(
     r"(?P<weekday>\w+)\s+"
     r"(?P<month>\w+)\s+"
@@ -31,10 +31,6 @@ TIME_PATTERN = re.compile(
 
 
 def normalize_signal_value(val):
-    """
-    把 cantools NamedSignalValue 等特殊对象转成可 JSON 序列化的值
-    NamedSignalValue → "name (value)"
-    """
     if isinstance(val, NamedSignalValue):
         return f"{val.name} ({val.value})"
     return val
@@ -48,7 +44,7 @@ def normalize_decoded_dict(decoded: dict) -> dict:
 
 
 class CanLogParseWorker(QThread):
-    progress = pyqtSignal(int, int)  # current, total
+    progress = pyqtSignal(int, int)
     finished = pyqtSignal(dict, list)
     error = pyqtSignal(str)
 
@@ -63,7 +59,6 @@ class CanLogParseWorker(QThread):
         self.ts_high = ts_high
         self.id_filter = id_filter
         self.one_signal_per_row = one_signal_per_row
-
         self.stat = {
             "total_raw": 0,
             "filtered_out": 0,
@@ -73,10 +68,9 @@ class CanLogParseWorker(QThread):
             "decode_fail_msgs": [],
         }
         self._all_rows = []
-        self.PROGRESS_EMIT_STEP = 200  # 每200条发送一次进度，减少UI压力
+        self.PROGRESS_EMIT_STEP = 200
 
     def _count_total_messages(self) -> int:
-        """快速遍历日志，统计有效can.Message总数量，不解码"""
         cnt = 0
         with can.LogReader(str(self.log_file)) as reader:
             for msg in reader:
@@ -91,7 +85,6 @@ class CanLogParseWorker(QThread):
             self.finished.emit(self.stat, self._all_rows)
             return
 
-        # 第一步：统计报文总数
         try:
             total_msg = self._count_total_messages()
         except Exception as e:
@@ -114,8 +107,6 @@ class CanLogParseWorker(QThread):
                 if not isinstance(msg, can.Message):
                     continue
                 processed += 1
-
-                # 间隔发射进度
                 if processed % self.PROGRESS_EMIT_STEP == 0:
                     self.progress.emit(processed, total_msg)
 
@@ -243,7 +234,7 @@ class CanLogParseWorker(QThread):
                         "status": "OK",
                         "error": ""
                     })
-            # 结束，设置100%
+
             self.progress.emit(total_msg, total_msg)
         except Exception as e:
             err_msg = f"解析循环内部异常: {str(e)}"
@@ -259,16 +250,17 @@ class LogParseWindow(QMainWindow):
         self.parsed_rows = []
         self.parse_worker = None
         self.base_datetime = None
-
-        # 排序状态
         self.sort_column_idx = 0
         self.sort_ascending = True
-        self.show_rows_cache = []  # 当前界面显示的列表，用于双击取数据
+        self.show_rows_cache = []
 
         self.setWindowTitle("CAN日志解析【独立窗口】")
         self.resize(1600, 850)
         self.build_ui()
         self.refresh_dbmap_label()
+
+    def get_parsed_rows(self):
+        return self.parsed_rows.copy()
 
     def build_ui(self):
         central = QWidget()
@@ -277,11 +269,13 @@ class LogParseWindow(QMainWindow):
 
         self.label_db_status = QLabel()
         self.label_db_status.setWordWrap(True)
-        self.label_db_status.setStyleSheet("padding:6px; background-color:#f0f7ff; border:1px solid #b8d8ff;")
+        self.label_db_status.setStyleSheet(
+            "padding:6px; background-color:#f0f7ff; border:1px solid #b8d8ff;"
+        )
         main_layout.addWidget(self.label_db_status)
 
         h_align = QHBoxLayout()
-        h_align.addWidget(QLabel("日志真实起始时间(对齐用) YYYY‑MM‑DD HH:MM:SS.fff:"))
+        h_align.addWidget(QLabel("日志真实起始时间(对齐用) YYYY-MM-DD HH:MM:SS.fff:"))
         self.edt_base_time = QLineEdit()
         self.edt_base_time.setPlaceholderText("选择asc日志自动读取头部时间，留空不偏移")
         btn_apply_align = QPushButton("应用时间对齐")
@@ -348,14 +342,11 @@ class LogParseWindow(QMainWindow):
         ])
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeToContents)
-        # 表头点击排序
         header.sectionClicked.connect(self.on_header_click)
-        # 双击行弹出详情对话框
         self.table.cellDoubleClicked.connect(self.on_table_double_click)
         main_layout.addWidget(self.table)
 
     def _show_detail_dialog(self, title: str, text_content: str):
-        """弹出详情对话框，带复制按钮，大文本可滚动"""
         dlg = QDialog(self)
         dlg.setWindowTitle(title)
         dlg.resize(700, 520)
@@ -365,17 +356,18 @@ class LogParseWindow(QMainWindow):
         text_edit.setReadOnly(True)
         lay.addWidget(text_edit)
         btn_copy = QPushButton("复制全部内容到剪贴板")
+
         def copy_text():
             from PyQt5.QtCore import QApplication
             QApplication.clipboard().setText(text_edit.toPlainText())
             QMessageBox.information(dlg, "提示", "已复制")
+
         btn_copy.clicked.connect(copy_text)
         lay.addWidget(btn_copy)
         dlg.exec_()
 
     def on_table_double_click(self, row, col):
-        """表格双击行，弹出详情"""
-        if row <0 or row >= len(self.show_rows_cache):
+        if row < 0 or row >= len(self.show_rows_cache):
             return
         row_data = self.show_rows_cache[row]
         align_t = self._calc_aligned_str(row_data["ts"])
@@ -391,7 +383,6 @@ class LogParseWindow(QMainWindow):
             "----------------------------------------\n"
         )
         if row_data["signal_json"] and row_data["status"] == "OK":
-            # 一条报文一行模式：展示格式化json全部信号
             try:
                 json_obj = json.loads(row_data["signal_json"])
                 pretty = json.dumps(json_obj, ensure_ascii=False, indent=2)
@@ -400,7 +391,6 @@ class LogParseWindow(QMainWindow):
                 full_text = base_info + row_data["signal_json"]
             self._show_detail_dialog(f"报文详情 {row_data['can_id']}", full_text)
         else:
-            # 一行一个信号模式
             sig_info = (
                 f"信号名称: {row_data['sig_name']}\n"
                 f"物理值: {row_data['phys_val']}\n"
@@ -420,13 +410,11 @@ class LogParseWindow(QMainWindow):
                         if not line:
                             break
                         line = line.strip()
-
                         raw_text = None
                         if line.startswith("date "):
                             raw_text = line[5:].strip()
                         elif line.startswith("Begin TriggerBlock "):
                             raw_text = line.replace("Begin TriggerBlock ", "").strip()
-
                         if raw_text is not None:
                             match = TIME_PATTERN.search(raw_text)
                             if match:
@@ -448,19 +436,6 @@ class LogParseWindow(QMainWindow):
                                 us = ms * 1000
                                 dt = datetime(year, month, day, h, mi, s, us)
                                 return dt.strftime("%Y-%m-%d %H:%M:%S.%f")
-
-                        if line.startswith("$DATE"):
-                            m_date = re.search(r"\$DATE\s+([\d\-\/]+)", line)
-                            date_str = m_date.group(1) if m_date else None
-                        if line.startswith("$TIME"):
-                            m_time = re.search(r"\$TIME\s+([\d:.]+)", line)
-                            time_str = m_time.group(1) if m_time else None
-                            if date_str and time_str:
-                                try:
-                                    dt = datetime.strptime(f"{date_str} {time_str}", "%Y-%m-%d %H:%M:%S.%f")
-                                    return dt.strftime("%Y-%m-%d %H:%M:%S.%f")
-                                except ValueError:
-                                    pass
             except Exception:
                 return ""
         elif suffix == ".blf":
@@ -494,7 +469,7 @@ class LogParseWindow(QMainWindow):
         try:
             self.base_datetime = datetime.strptime(txt, "%Y-%m-%d %H:%M:%S.%f")
         except ValueError:
-            QMessageBox.critical(self, "格式错误", "格式应为 YYYY‑MM‑DD HH:MM:SS.ffffff")
+            QMessageBox.critical(self, "格式错误", "格式应为 YYYY-MM-DD HH:MM:SS.ffffff")
             return
         QMessageBox.information(self, "成功", "时间对齐已应用")
         self.apply_filter()
@@ -536,12 +511,10 @@ class LogParseWindow(QMainWindow):
         if self.parse_worker and self.parse_worker.isRunning():
             QMessageBox.warning(self, "提示", "正在解析，请等待")
             return
-
         t_start = self.spin_t_start.value() if self.spin_t_start.value() > 0 else None
         t_end = self.spin_t_end.value() if self.spin_t_end.value() > 0 else None
         ch_text = self.cbo_channel.currentText()
         filter_ch = None if ch_text == "全部通道" else int(ch_text)
-
         id_filter_text = self.edt_id_filter.text().strip()
         id_filter = None
         if id_filter_text:
@@ -552,11 +525,9 @@ class LogParseWindow(QMainWindow):
                     id_filter.add(int(part, 16) if part.startswith("0x") else int(part))
                 except ValueError:
                     pass
-
         one_sig_row = self.radio_sig_row.isChecked()
         self.progress.setVisible(True)
         self.progress.setValue(0)
-
         self.parse_worker = CanLogParseWorker(
             log_path, self.db_map, filter_ch, t_start, t_end, id_filter, one_sig_row
         )
@@ -598,44 +569,39 @@ class LogParseWindow(QMainWindow):
         self.fill_table(show)
 
     def _sort_show_list(self, show_list):
-        """根据 self.sort_column_idx / sort_ascending 对过滤后列表排序"""
         col = self.sort_column_idx
-
         def get_key(row):
-            if col == 0:  # 相对时间戳(s) float
+            if col == 0:
                 return row["ts"]
-            elif col == 1:  #对齐后真实时间
+            elif col == 1:
                 return self._calc_aligned_str(row["ts"])
-            elif col == 2: #原始通道
+            elif col == 2:
                 return row["ch"]
-            elif col == 3: #CAN ID
+            elif col == 3:
                 return row["can_id"].upper()
-            elif col ==4: #发送ECU
+            elif col ==4:
                 return row["sender"].lower()
-            elif col ==5: #报文名称
+            elif col ==5:
                 return row["msg_name"].lower()
-            elif col ==6: #信号名称
+            elif col ==6:
                 return row["sig_name"].lower()
-            elif col ==7: #物理值
+            elif col ==7:
                 try:
                     return float(row["phys_val"])
                 except (ValueError, TypeError):
                     return str(row["phys_val"])
-            elif col ==8: #单位
+            elif col ==8:
                 return row["unit"].lower()
-            elif col ==9: #状态
+            elif col ==9:
                 return row["status"].lower()
-            elif col ==10: #错误信息
+            elif col ==10:
                 return row.get("error","").lower()
             else:
                 return row["ts"]
-
         show_list.sort(key=get_key, reverse=not self.sort_ascending)
 
     def on_header_click(self, logicalIndex):
-        """表头点击事件，切换排序"""
         if self.sort_column_idx == logicalIndex:
-            #同一列点击，反转升降序
             self.sort_ascending = not self.sort_ascending
         else:
             self.sort_column_idx = logicalIndex
@@ -672,6 +638,7 @@ class LogParseWindow(QMainWindow):
             d = dict(r)
             d["align_time"] = self._calc_aligned_str(r["ts"])
             export_rows.append(d)
+
         with open(fp, "w", encoding="utf-8-sig", newline="") as f:
             w = csv.DictWriter(f, fieldnames=export_rows[0].keys())
             w.writeheader()

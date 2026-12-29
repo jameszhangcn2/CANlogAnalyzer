@@ -1,0 +1,12 @@
+{
+  "dbc_a_path": "C:/STLA/tools/CANlogAnalyzer/logs/Project__332TR_BH_CAN_E2A_R2_(11_11_2025)_plusCR20083.dbc",
+  "dbc_b_path": "C:/STLA/tools/CANlogAnalyzer/logs/Project__332TR_C1_CAN_E2A_R2_(13_11_2025)_plusCR20058.dbc",
+  "channel_bind": {
+    "0": "B",
+    "1": "A"
+  },
+  "log1_path": "C:/STLA/tools/CANlogAnalyzer/logs/testLogs.asc",
+  "log2_path": "",
+  "filter_t_start": 0.0,
+  "filter_t_end": 0.0
+}
