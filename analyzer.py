@@ -19,6 +19,7 @@ import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT
 from matplotlib.widgets import Slider
+from period_stat_window import MessagePeriodStatWindow
 
 plt.rcParams["font.sans-serif"] = ["SimHei", "Microsoft YaHei"]
 plt.rcParams["axes.unicode_minus"] = False
@@ -160,6 +161,8 @@ class CanLogAnalyzerMain(QMainWindow):
         self.plot_mode = "stacked"
         self.current_sig_data = []
 
+        self.period_stat_win = None
+
         self._build_ui()
         self._restore_all_settings()
 
@@ -263,10 +266,14 @@ class CanLogAnalyzerMain(QMainWindow):
         btn_fetch_data_top.clicked.connect(self.fetch_parse_result_from_subwin)
         btn_open_parser = QPushButton("打开【独立CAN日志解析窗口】")
         btn_open_parser.clicked.connect(self.open_parse_subwindow)
+        btn_period_stat = QPushButton("打开报文周期统计")
+        btn_period_stat.clicked.connect(self.open_period_stat_window)
         h_btn.addWidget(btn_fetch_data_top)
+        h_btn.addWidget(btn_period_stat)
         h_btn.addStretch()
         h_btn.addWidget(btn_open_parser)
         main_layout.addLayout(h_btn)
+
 
         grp_stat_plot = QGroupBox("信号统计与绘图（使用解析窗口的数据）")
         lay_stat = QVBoxLayout(grp_stat_plot)
@@ -421,6 +428,19 @@ class CanLogAnalyzerMain(QMainWindow):
             self.sync_dbmap_to_subwindow()
             self.parse_sub_win.raise_()
             self.parse_sub_win.activateWindow()
+
+    def open_period_stat_window(self):
+        if self.period_stat_win is None or not self.period_stat_win.isVisible():
+            self.period_stat_win = MessagePeriodStatWindow(self)
+
+        all_msg = []
+        all_msg.extend([x["msg"] for x in self.log1])
+        all_msg.extend([x["msg"] for x in self.log2])
+
+        self.period_stat_win.set_log_data(all_msg, self.db_map)
+        self.period_stat_win.show()
+        self.period_stat_win.raise_()
+        self.period_stat_win.activateWindow()
 
     def fetch_parse_result_from_subwin(self):
         if self.parse_sub_win is None or not self.parse_sub_win.isVisible():
@@ -591,10 +611,7 @@ class CanLogAnalyzerMain(QMainWindow):
                     ax.set_xticklabels([])
             axes[-1].set_xlabel("相对时间戳 s")
 
-            def sync_xlim(event):
-                src_ax = event.inaxes
-                if src_ax is None:
-                    return
+            def sync_xlim(src_ax):
                 xlo, xhi = src_ax.get_xlim()
                 for a in axes:
                     if a is not src_ax:
