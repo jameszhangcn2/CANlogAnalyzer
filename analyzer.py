@@ -189,7 +189,7 @@ class CanLogAnalyzerMain(QMainWindow):
 
         main_layout.addWidget(grp_log)
 
-        # 【已移除：分析Log1、绘图Log1、双日志对比绘图】
+        # 【已移除：分析Log1、绘图Log1、双日志对比绘图；移除无效状态分段表Tab】
         h_btn = QHBoxLayout()
         btn_fetch_data_top = QPushButton("拉取解析窗口结果")
         btn_fetch_data_top.clicked.connect(self.fetch_parse_result_from_subwin)
@@ -243,11 +243,6 @@ class CanLogAnalyzerMain(QMainWindow):
         main_layout.addWidget(grp_stat_plot)
 
         self.tab = QTabWidget()
-        self.table_seg = QTableWidget()
-        self.table_seg.setColumnCount(5)
-        self.table_seg.setHorizontalHeaderLabels(["起始时间","结束时间","时长(s)","通道","状态"])
-        self.tab.addTab(self.table_seg, "状态分段表")
-
         self.canvas = MplCanvas()
         self.tab.addTab(self.canvas, "绘图")
         main_layout.addWidget(self.tab)
@@ -398,13 +393,14 @@ class CanLogAnalyzerMain(QMainWindow):
         use_end = not (abs(t_end_filter - min_sp) < 1e-9)
 
         if use_start and use_end and (t_start_filter >= t_end_filter):
-            return [], [], "时间过滤区间非法：起始 >= 结束"
+            return [], [], {}, "时间过滤区间非法：起始 >= 结束"
 
         ts_list = []
         val_list = []
         raw_match_count = 0
         raw_ts_sample = []
-        pat_enum = re.compile(r"\(([\-+]?\d+\.?\d*)\)")
+        pat_enum = re.compile(r"^(.*?)\s*\(([\-+]?\d+\.?\d*)\)$")
+        enum_mapping = dict()
 
         for r in self.parsed_rows:
             if r.get("status") != "OK":
@@ -436,15 +432,18 @@ class CanLogAnalyzerMain(QMainWindow):
                 s = str(raw_val)
                 m = pat_enum.search(s)
                 if m:
+                    enum_name = m.group(1).strip()
+                    num_str = m.group(2)
                     try:
-                        v = float(m.group(1))
+                        v = float(num_str)
+                        enum_mapping[enum_name] = v
                     except ValueError:
                         v = None
             if v is not None:
                 ts_list.append(ts)
                 val_list.append(v)
 
-        # 调试打印，正式使用后可注释删除
+        # 调试打印，正式版本可注释
         print("-"*60)
         print(f"[DEBUG‑SIGNAL] {sig_full_name}")
         print(f"  【原始命中行数(未时间过滤)】 raw_match_count = {raw_match_count}")
@@ -453,11 +452,12 @@ class CanLogAnalyzerMain(QMainWindow):
             print(f"  原始时间范围: min={min(raw_ts_sample):.3f}, max={max(raw_ts_sample):.3f}")
         else:
             print(f"  原始时间戳样本: 无，parsed_rows中找不到该报文.信号组合")
+        print(f"  枚举映射: {enum_mapping}")
         print(f"  过滤条件 -> use_start={use_start}, t_start={t_start_filter:.2f}; use_end={use_end}, t_end={t_end_filter:.2f}")
         print(f"  【经过时间+类型过滤后有效采样】 valid_count = {len(ts_list)}")
         print("-"*60)
 
-        return ts_list, val_list, ""
+        return ts_list, val_list, enum_mapping, ""
 
     def calc_selected_signals_stat(self):
         items = self.list_sig.selectedItems()
@@ -476,7 +476,7 @@ class CanLogAnalyzerMain(QMainWindow):
 
         for item in items:
             sig = item.text()
-            ts_list, val_list, err_msg = self._get_filtered_signal_data(sig)
+            ts_list, val_list, enum_mapping, err_msg = self._get_filtered_signal_data(sig)
             if err_msg:
                 out_text.append(f"【{sig}】：{err_msg}")
                 continue
@@ -488,9 +488,12 @@ class CanLogAnalyzerMain(QMainWindow):
             v_min = float(np.min(arr))
             v_max = float(np.max(arr))
             v_mean = float(np.mean(arr))
-            out_text.append(
-                f"【{sig}】采样={cnt} | min={v_min:.4f} | max={v_max:.4f} | avg={v_mean:.4f}"
-            )
+            line = f"【{sig}】采样={cnt} | min={v_min:.4f} | max={v_max:.4f} | avg={v_mean:.4f}"
+            if enum_mapping:
+                map_str = ", ".join([f"{k}({v})" for k, v in enum_mapping.items()])
+                line += f"\n    枚举映射：{map_str}"
+            out_text.append(line)
+
         final_text = "\n".join(out_text)
         if not overlap_ok:
             self._set_label_red(self.label_sig_stat, final_text)
@@ -508,7 +511,7 @@ class CanLogAnalyzerMain(QMainWindow):
         plotted_count = 0
         for item in items:
             sig = item.text()
-            ts_list, val_list, err_msg = self._get_filtered_signal_data(sig)
+            ts_list, val_list, enum_mapping, err_msg = self._get_filtered_signal_data(sig)
             if err_msg:
                 QMessageBox.warning(self, "区间错误", err_msg)
                 return
