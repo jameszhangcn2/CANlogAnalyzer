@@ -6,7 +6,8 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLineEdit, QLabel, QTableWidget, QTableWidgetItem,
     QTabWidget, QGroupBox, QDoubleSpinBox, QFileDialog,
-    QMessageBox, QComboBox, QFormLayout, QListWidget, QListWidgetItem
+    QMessageBox, QComboBox, QFormLayout, QListWidget, QListWidgetItem,
+    QDialog
 )
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QPalette, QColor
@@ -15,6 +16,7 @@ import cantools
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT
 
 # matplotlib中文设置
 plt.rcParams["font.sans-serif"] = ["SimHei", "Microsoft YaHei"]
@@ -63,11 +65,37 @@ class MplCanvas(FigureCanvas):
 from log_parse_window import LogParseWindow
 
 
+# 独立放大绘图弹窗对话框
+class PlotZoomDialog(QDialog):
+    def __init__(self, parent, src_axes_data):
+        super().__init__(parent)
+        self.setWindowTitle("绘图【放大独立窗口】")
+        self.resize(1200, 800)
+        layout = QVBoxLayout(self)
+
+        self.fig = plt.Figure(figsize=(12,8), dpi=100)
+        self.canvas = FigureCanvas(self.fig)
+        self.toolbar = NavigationToolbar2QT(self.canvas, self)
+        layout.addWidget(self.toolbar)
+        layout.addWidget(self.canvas)
+
+        ax = self.fig.add_subplot(111)
+        # 重绘曲线数据
+        for label, x_data, y_data in src_axes_data["lines"]:
+            ax.plot(x_data, y_data, label=label, linewidth=1.1)
+        ax.set_xlabel(src_axes_data["xlabel"])
+        ax.set_ylabel(src_axes_data["ylabel"])
+        ax.grid(True, alpha=0.3)
+        if src_axes_data["has_legend"]:
+            ax.legend(fontsize=8)
+        self.canvas.draw()
+
+
 class CanLogAnalyzerMain(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("CAN日志工具 - 主窗口")
-        self.resize(1300, 850)
+        self.resize(1400, 900)
 
         self.config = load_config()
 
@@ -86,6 +114,9 @@ class CanLogAnalyzerMain(QMainWindow):
         self.parsed_rows = []
         self.parsed_t_min = None
         self.parsed_t_max = None
+
+        # 保存当前绘图曲线数据，供弹窗使用
+        self.current_plot_lines = []
 
         self._build_ui()
         self._restore_all_settings()
@@ -139,9 +170,13 @@ class CanLogAnalyzerMain(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
+        main_layout.setSpacing(6)
+        main_layout.setContentsMargins(8, 8, 8, 8)
 
+        # ========== DBC与通道绑定 ==========
         grp_dbc = QGroupBox("DBC 与通道绑定")
         lay_dbc = QFormLayout(grp_dbc)
+        lay_dbc.setSpacing(4)
 
         self.edt_dbc_a = QLineEdit()
         btn_dbc_a = QPushButton("选择 DBC‑A")
@@ -163,11 +198,12 @@ class CanLogAnalyzerMain(QMainWindow):
         lay_dbc.addRow("日志原始通道", self.cbo_log_chan)
         lay_dbc.addRow("目标DBC库", self.cbo_target_db)
         lay_dbc.addRow("", btn_bind)
+        main_layout.addWidget(grp_dbc, stretch=0)
 
-        main_layout.addWidget(grp_dbc)
-
+        # ========== 日志加载 ==========
         grp_log = QGroupBox("日志加载")
         lay_log = QVBoxLayout(grp_log)
+        lay_log.setSpacing(4)
 
         h_log1 = QHBoxLayout()
         self.edt_log1 = QLineEdit()
@@ -186,30 +222,30 @@ class CanLogAnalyzerMain(QMainWindow):
         h_log2.addWidget(self.edt_log2)
         h_log2.addWidget(btn_load_log2)
         lay_log.addLayout(h_log2)
+        main_layout.addWidget(grp_log, stretch=0)
 
-        main_layout.addWidget(grp_log)
-
-        # 【已移除：分析Log1、绘图Log1、双日志对比绘图；移除无效状态分段表Tab】
+        # ========== 顶层功能按钮 ==========
         h_btn = QHBoxLayout()
         btn_fetch_data_top = QPushButton("拉取解析窗口结果")
         btn_fetch_data_top.clicked.connect(self.fetch_parse_result_from_subwin)
-
         btn_open_parser = QPushButton("打开【独立CAN日志解析窗口】")
         btn_open_parser.clicked.connect(self.open_parse_subwindow)
-
         h_btn.addWidget(btn_fetch_data_top)
         h_btn.addStretch()
         h_btn.addWidget(btn_open_parser)
         main_layout.addLayout(h_btn)
 
+        # ========== 信号统计绘图控制组 ==========
         grp_stat_plot = QGroupBox("信号统计与绘图（使用解析窗口的数据）")
         lay_stat = QVBoxLayout(grp_stat_plot)
+        lay_stat.setSpacing(5)
 
         h_row1 = QHBoxLayout()
         h_row1.addWidget(QLabel("多选信号(Ctrl/Shift):"))
         self.list_sig = QListWidget()
         self.list_sig.setSelectionMode(QListWidget.ExtendedSelection)
-        self.list_sig.setMinimumHeight(120)
+        self.list_sig.setMinimumHeight(80)
+        self.list_sig.setMaximumHeight(130)
         self.list_sig.itemSelectionChanged.connect(self.on_sel_changed)
         h_row1.addWidget(self.list_sig)
         lay_stat.addLayout(h_row1)
@@ -229,26 +265,43 @@ class CanLogAnalyzerMain(QMainWindow):
 
         btn_save_fig = QPushButton("导出图表图片")
         btn_save_fig.clicked.connect(self.export_figure_image)
+        btn_pop_zoom = QPushButton("弹窗放大绘图")
+        btn_pop_zoom.clicked.connect(self.pop_zoom_plot_window)
 
         h_row2.addStretch()
         h_row2.addWidget(btn_save_fig)
+        h_row2.addWidget(btn_pop_zoom)
         lay_stat.addLayout(h_row2)
 
         self.label_time_range = QLabel("数据时间范围：暂无")
         lay_stat.addWidget(self.label_time_range)
-
         self.label_sig_stat = QLabel("统计：暂无数据，请先加载解析结果")
         lay_stat.addWidget(self.label_sig_stat)
 
-        main_layout.addWidget(grp_stat_plot)
+        main_layout.addWidget(grp_stat_plot, stretch=0)
 
+        # ========== 绘图区：stretch=10，抢占窗口剩余绝大部分高度 ==========
         self.tab = QTabWidget()
         self.canvas = MplCanvas()
         self.tab.addTab(self.canvas, "绘图")
-        main_layout.addWidget(self.tab)
+        main_layout.addWidget(self.tab, stretch=10)
 
         self.sp_filter_t_start.valueChanged.connect(self._save_current_config)
         self.sp_filter_t_end.valueChanged.connect(self._save_current_config)
+
+    def pop_zoom_plot_window(self):
+        """弹窗放大绘图，使用保存的曲线数据重新绘制"""
+        if not self.current_plot_lines:
+            QMessageBox.information(self, "提示", "当前没有绘图数据，先选中信号绘图！")
+            return
+        src_data = {
+            "lines": self.current_plot_lines,
+            "xlabel": "相对时间戳 s",
+            "ylabel": "物理值",
+            "has_legend": len(self.current_plot_lines) >0
+        }
+        dlg = PlotZoomDialog(self, src_data)
+        dlg.exec_()
 
     def _set_label_red(self, label: QLabel, text: str):
         pal = label.palette()
@@ -443,15 +496,13 @@ class CanLogAnalyzerMain(QMainWindow):
                 ts_list.append(ts)
                 val_list.append(v)
 
-        # 调试打印，正式版本可注释
+        # 调试打印，正式版本可以注释
         print("-"*60)
         print(f"[DEBUG‑SIGNAL] {sig_full_name}")
         print(f"  【原始命中行数(未时间过滤)】 raw_match_count = {raw_match_count}")
         if raw_ts_sample:
             print(f"  原始时间戳样本(前10): {raw_ts_sample[:10]}")
             print(f"  原始时间范围: min={min(raw_ts_sample):.3f}, max={max(raw_ts_sample):.3f}")
-        else:
-            print(f"  原始时间戳样本: 无，parsed_rows中找不到该报文.信号组合")
         print(f"  枚举映射: {enum_mapping}")
         print(f"  过滤条件 -> use_start={use_start}, t_start={t_start_filter:.2f}; use_end={use_end}, t_end={t_end_filter:.2f}")
         print(f"  【经过时间+类型过滤后有效采样】 valid_count = {len(ts_list)}")
@@ -502,6 +553,7 @@ class CanLogAnalyzerMain(QMainWindow):
 
     def draw_multi_signal_curve(self):
         items = self.list_sig.selectedItems()
+        self.current_plot_lines = []
         if not items:
             self.canvas.axes.clear()
             self.canvas.axes.grid(True, alpha=0.3)
@@ -518,6 +570,7 @@ class CanLogAnalyzerMain(QMainWindow):
             if not ts_list:
                 continue
             self.canvas.axes.plot(ts_list, val_list, label=sig, linewidth=1.1)
+            self.current_plot_lines.append((sig, ts_list.copy(), val_list.copy()))
             plotted_count += 1
         self.canvas.axes.set_xlabel("相对时间戳 s")
         self.canvas.axes.set_ylabel("物理值")
@@ -525,7 +578,7 @@ class CanLogAnalyzerMain(QMainWindow):
         if plotted_count > 0:
             self.canvas.axes.legend(fontsize=8)
         self.canvas.draw()
-        self.tab.setCurrentIndex(1)
+        self.tab.setCurrentIndex(0)
 
     def export_figure_image(self):
         fp, _ = QFileDialog.getSaveFileName(self, "导出图表图片", "", "PNG图片 (*.png)")
