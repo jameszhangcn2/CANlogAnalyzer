@@ -2,23 +2,24 @@ import sys
 import json
 import os
 import re
+import bisect
+import numpy as np
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLineEdit, QLabel, QTableWidget, QTableWidgetItem,
     QTabWidget, QGroupBox, QDoubleSpinBox, QFileDialog,
     QMessageBox, QComboBox, QFormLayout, QListWidget, QListWidgetItem,
-    QDialog
+    QDialog, QRadioButton, QButtonGroup
 )
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QPalette, QColor
 import can
 import cantools
-import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT
+from matplotlib.widgets import Slider
 
-# matplotlib中文设置
 plt.rcParams["font.sans-serif"] = ["SimHei", "Microsoft YaHei"]
 plt.rcParams["axes.unicode_minus"] = False
 
@@ -56,39 +57,84 @@ def save_config(cfg):
 class MplCanvas(FigureCanvas):
     def __init__(self, parent=None, width=8, height=5, dpi=100):
         fig = plt.Figure(figsize=(width, height), dpi=dpi)
-        self.axes = fig.add_subplot(111)
+        self.fig = fig
         super().__init__(fig)
         self.setParent(parent)
-        self.axes.grid(True, alpha=0.3)
 
 
 from log_parse_window import LogParseWindow
 
 
-# 独立放大绘图弹窗对话框
 class PlotZoomDialog(QDialog):
-    def __init__(self, parent, src_axes_data):
+    def __init__(self, parent, sig_data_list):
         super().__init__(parent)
-        self.setWindowTitle("绘图【放大独立窗口】")
-        self.resize(1200, 800)
-        layout = QVBoxLayout(self)
+        self.setWindowTitle("放大视图 - 时间对齐")
+        self.resize(1300, 900)
+        self.sig_data_list = sig_data_list
+        self.align_t = 0.0
 
-        self.fig = plt.Figure(figsize=(12,8), dpi=100)
+        layout = QVBoxLayout(self)
+        self.fig = plt.Figure()
         self.canvas = FigureCanvas(self.fig)
         self.toolbar = NavigationToolbar2QT(self.canvas, self)
         layout.addWidget(self.toolbar)
         layout.addWidget(self.canvas)
 
-        ax = self.fig.add_subplot(111)
-        # 重绘曲线数据
-        for label, x_data, y_data in src_axes_data["lines"]:
-            ax.plot(x_data, y_data, label=label, linewidth=1.1)
-        ax.set_xlabel(src_axes_data["xlabel"])
-        ax.set_ylabel(src_axes_data["ylabel"])
-        ax.grid(True, alpha=0.3)
-        if src_axes_data["has_legend"]:
-            ax.legend(fontsize=8)
+        n = len(self.sig_data_list)
+        if n == 0:
+            return
+
+        gs = self.fig.add_gridspec(n + 1, 1, height_ratios=[1] * n + [0.06], hspace=0.3)
+        self.axes = []
+        self.vlines = []
+        for i, sdata in enumerate(self.sig_data_list):
+            ax = self.fig.add_subplot(gs[i, 0])
+            ax.plot(sdata["ts"], sdata["val"], label=sdata["name"], linewidth=1.1)
+            ax.set_ylabel(sdata["name"], fontsize=9)
+            ax.grid(True, alpha=0.3)
+            vl = ax.axvline(x=self.align_t, color="red", lw=1.5)
+            self.axes.append(ax)
+            self.vlines.append(vl)
+        self.axes[-1].set_xlabel("时间 s")
+
+        slider_ax = self.fig.add_subplot(gs[n, 0])
+        t_min = min(s["ts"][0] for s in self.sig_data_list if len(s["ts"]) > 0)
+        t_max = max(s["ts"][-1] for s in self.sig_data_list if len(s["ts"]) > 0)
+        self.slider = Slider(slider_ax, "对齐时间", t_min, t_max, valinit=(t_min + t_max) / 2)
+        self.align_t = self.slider.val
+        self.slider.on_changed(self.on_slider_change)
+
+        self.info_text = self.fig.text(0.02, 0.98, "", va="top", fontsize=10)
+        self._update_info()
         self.canvas.draw()
+
+    def get_val_at_t(self, ts_arr, val_arr, t):
+        idx = bisect.bisect_left(ts_arr, t)
+        if idx <= 0:
+            return val_arr[0]
+        if idx >= len(ts_arr):
+            return val_arr[-1]
+        t0, v0 = ts_arr[idx - 1], val_arr[idx - 1]
+        t1, v1 = ts_arr[idx], val_arr[idx]
+        if t1 == t0:
+            return v0
+        return v0 + (v1 - v0) * (t - t0) / (t1 - t0)
+
+    def on_slider_change(self, val):
+        self.align_t = val
+        for vl in self.vlines:
+            vl.set_xdata([val, val])
+        self._update_info()
+        self.canvas.draw_idle()
+
+    def _update_info(self):
+        lines = [f"t = {self.align_t:.4f} s"]
+        for s in self.sig_data_list:
+            if len(s["ts"]) == 0:
+                continue
+            v = self.get_val_at_t(np.array(s["ts"]), np.array(s["val"]), self.align_t)
+            lines.append(f"{s['name']}: {v:.4f}")
+        self.info_text.set_text("\n".join(lines))
 
 
 class CanLogAnalyzerMain(QMainWindow):
@@ -96,7 +142,6 @@ class CanLogAnalyzerMain(QMainWindow):
         super().__init__()
         self.setWindowTitle("CAN日志工具 - 主窗口")
         self.resize(1400, 900)
-
         self.config = load_config()
 
         self.db_map = dict()
@@ -107,16 +152,13 @@ class CanLogAnalyzerMain(QMainWindow):
 
         self.log1 = []
         self.log2 = []
-        self.segments1 = []
-        self.rule_cfg = dict()
-
         self.parse_sub_win = None
         self.parsed_rows = []
         self.parsed_t_min = None
         self.parsed_t_max = None
 
-        # 保存当前绘图曲线数据，供弹窗使用
-        self.current_plot_lines = []
+        self.plot_mode = "stacked"
+        self.current_sig_data = []
 
         self._build_ui()
         self._restore_all_settings()
@@ -146,7 +188,6 @@ class CanLogAnalyzerMain(QMainWindow):
 
         self.edt_log1.setText(self.config.get("log1_path", ""))
         self.edt_log2.setText(self.config.get("log2_path", ""))
-
         self.sp_filter_t_start.setValue(self.config.get("filter_t_start", 0.0))
         self.sp_filter_t_end.setValue(self.config.get("filter_t_end", 0.0))
 
@@ -173,23 +214,19 @@ class CanLogAnalyzerMain(QMainWindow):
         main_layout.setSpacing(6)
         main_layout.setContentsMargins(8, 8, 8, 8)
 
-        # ========== DBC与通道绑定 ==========
         grp_dbc = QGroupBox("DBC 与通道绑定")
         lay_dbc = QFormLayout(grp_dbc)
         lay_dbc.setSpacing(4)
-
         self.edt_dbc_a = QLineEdit()
         btn_dbc_a = QPushButton("选择 DBC‑A")
         btn_dbc_a.clicked.connect(self.on_select_dbc_a)
         lay_dbc.addRow("DBC‑A:", self.edt_dbc_a)
         lay_dbc.addRow("", btn_dbc_a)
-
         self.edt_dbc_b = QLineEdit()
         btn_dbc_b = QPushButton("选择 DBC‑B")
         btn_dbc_b.clicked.connect(self.on_select_dbc_b)
         lay_dbc.addRow("DBC‑B:", self.edt_dbc_b)
         lay_dbc.addRow("", btn_dbc_b)
-
         self.cbo_log_chan = QComboBox()
         self.cbo_target_db = QComboBox()
         self.cbo_target_db.addItems(["DBC A", "DBC B"])
@@ -200,11 +237,9 @@ class CanLogAnalyzerMain(QMainWindow):
         lay_dbc.addRow("", btn_bind)
         main_layout.addWidget(grp_dbc, stretch=0)
 
-        # ========== 日志加载 ==========
         grp_log = QGroupBox("日志加载")
         lay_log = QVBoxLayout(grp_log)
         lay_log.setSpacing(4)
-
         h_log1 = QHBoxLayout()
         self.edt_log1 = QLineEdit()
         btn_load_log1 = QPushButton("加载 Log1")
@@ -213,7 +248,6 @@ class CanLogAnalyzerMain(QMainWindow):
         h_log1.addWidget(self.edt_log1)
         h_log1.addWidget(btn_load_log1)
         lay_log.addLayout(h_log1)
-
         h_log2 = QHBoxLayout()
         self.edt_log2 = QLineEdit()
         btn_load_log2 = QPushButton("加载 Log2")
@@ -224,7 +258,6 @@ class CanLogAnalyzerMain(QMainWindow):
         lay_log.addLayout(h_log2)
         main_layout.addWidget(grp_log, stretch=0)
 
-        # ========== 顶层功能按钮 ==========
         h_btn = QHBoxLayout()
         btn_fetch_data_top = QPushButton("拉取解析窗口结果")
         btn_fetch_data_top.clicked.connect(self.fetch_parse_result_from_subwin)
@@ -235,10 +268,23 @@ class CanLogAnalyzerMain(QMainWindow):
         h_btn.addWidget(btn_open_parser)
         main_layout.addLayout(h_btn)
 
-        # ========== 信号统计绘图控制组 ==========
         grp_stat_plot = QGroupBox("信号统计与绘图（使用解析窗口的数据）")
         lay_stat = QVBoxLayout(grp_stat_plot)
         lay_stat.setSpacing(5)
+
+        h_row0 = QHBoxLayout()
+        self.radio_stack = QRadioButton("层叠绘图")
+        self.radio_sep = QRadioButton("分图对齐绘图")
+        self.radio_stack.setChecked(True)
+        self.bg_mode = QButtonGroup()
+        self.bg_mode.addButton(self.radio_stack, 0)
+        self.bg_mode.addButton(self.radio_sep, 1)
+        self.bg_mode.buttonClicked.connect(self.on_plot_mode_change)
+        h_row0.addWidget(QLabel("绘图模式："))
+        h_row0.addWidget(self.radio_stack)
+        h_row0.addWidget(self.radio_sep)
+        h_row0.addStretch()
+        lay_stat.addLayout(h_row0)
 
         h_row1 = QHBoxLayout()
         h_row1.addWidget(QLabel("多选信号(Ctrl/Shift):"))
@@ -256,7 +302,6 @@ class CanLogAnalyzerMain(QMainWindow):
         self.sp_filter_t_start.setMinimum(0.0)
         self.sp_filter_t_start.setSpecialValueText("不限")
         h_row2.addWidget(self.sp_filter_t_start)
-
         h_row2.addWidget(QLabel("结束(s)"))
         self.sp_filter_t_end = QDoubleSpinBox()
         self.sp_filter_t_end.setMinimum(0.0)
@@ -267,7 +312,6 @@ class CanLogAnalyzerMain(QMainWindow):
         btn_save_fig.clicked.connect(self.export_figure_image)
         btn_pop_zoom = QPushButton("弹窗放大绘图")
         btn_pop_zoom.clicked.connect(self.pop_zoom_plot_window)
-
         h_row2.addStretch()
         h_row2.addWidget(btn_save_fig)
         h_row2.addWidget(btn_pop_zoom)
@@ -277,10 +321,8 @@ class CanLogAnalyzerMain(QMainWindow):
         lay_stat.addWidget(self.label_time_range)
         self.label_sig_stat = QLabel("统计：暂无数据，请先加载解析结果")
         lay_stat.addWidget(self.label_sig_stat)
-
         main_layout.addWidget(grp_stat_plot, stretch=0)
 
-        # ========== 绘图区：stretch=10，抢占窗口剩余绝大部分高度 ==========
         self.tab = QTabWidget()
         self.canvas = MplCanvas()
         self.tab.addTab(self.canvas, "绘图")
@@ -289,18 +331,18 @@ class CanLogAnalyzerMain(QMainWindow):
         self.sp_filter_t_start.valueChanged.connect(self._save_current_config)
         self.sp_filter_t_end.valueChanged.connect(self._save_current_config)
 
+    def on_plot_mode_change(self):
+        if self.bg_mode.checkedId() == 0:
+            self.plot_mode = "stacked"
+        else:
+            self.plot_mode = "separate"
+        self.draw_multi_signal_curve()
+
     def pop_zoom_plot_window(self):
-        """弹窗放大绘图，使用保存的曲线数据重新绘制"""
-        if not self.current_plot_lines:
-            QMessageBox.information(self, "提示", "当前没有绘图数据，先选中信号绘图！")
+        if not self.current_sig_data:
+            QMessageBox.information(self, "提示", "当前没有绘图数据，请先选中信号绘图！")
             return
-        src_data = {
-            "lines": self.current_plot_lines,
-            "xlabel": "相对时间戳 s",
-            "ylabel": "物理值",
-            "has_legend": len(self.current_plot_lines) >0
-        }
-        dlg = PlotZoomDialog(self, src_data)
+        dlg = PlotZoomDialog(self, self.current_sig_data)
         dlg.exec_()
 
     def _set_label_red(self, label: QLabel, text: str):
@@ -316,7 +358,6 @@ class CanLogAnalyzerMain(QMainWindow):
         label.setText(text)
 
     def on_sel_changed(self):
-        """信号列表选中变化：自动统计 + 自动绘图"""
         self.calc_selected_signals_stat()
         self.draw_multi_signal_curve()
 
@@ -363,7 +404,6 @@ class CanLogAnalyzerMain(QMainWindow):
                 QMessageBox.warning(self, "提示", "请先加载DBC‑B")
                 return
             self.db_map[ch] = (self.db_b, self.db_b_path)
-
         self._save_current_config()
         QMessageBox.information(self, "完成", f"通道{ch}绑定 {target}，配置已保存")
         self.sync_dbmap_to_subwindow()
@@ -391,7 +431,6 @@ class CanLogAnalyzerMain(QMainWindow):
             QMessageBox.warning(self, "提示", "解析窗口暂无解析结果，请执行【开始解析】")
             return
         self.parsed_rows = rows
-
         all_ts = []
         sig_set = set()
         for r in self.parsed_rows:
@@ -402,11 +441,9 @@ class CanLogAnalyzerMain(QMainWindow):
                     sig_set.add(f"{r['msg_name']}.{r['sig_name']}")
                 except Exception:
                     continue
-
         self.list_sig.clear()
         for s in sorted(sig_set):
             QListWidgetItem(s, self.list_sig)
-
         if all_ts:
             self.parsed_t_min = min(all_ts)
             self.parsed_t_max = max(all_ts)
@@ -416,7 +453,6 @@ class CanLogAnalyzerMain(QMainWindow):
             self.parsed_t_min = None
             self.parsed_t_max = None
             self._set_label_normal(self.label_time_range, "数据时间范围：无有效时间戳")
-
         self._set_label_normal(self.label_sig_stat, f"已加载解析数据，共 {len(sig_set)} 个可用信号")
 
     def _check_filter_overlap(self, filter_start, filter_end):
@@ -425,13 +461,10 @@ class CanLogAnalyzerMain(QMainWindow):
         data_low = self.parsed_t_min
         data_high = self.parsed_t_max
         min_sp = self.sp_filter_t_start.minimum()
-
         use_start = not (abs(filter_start - min_sp) < 1e-9)
         use_end = not (abs(filter_end - min_sp) < 1e-9)
-
         f_low = filter_start if use_start else -float("inf")
         f_high = filter_end if use_end else float("inf")
-
         if f_high < data_low or f_low > data_high:
             return False, "过滤区间超出原始数据范围"
         return True, ""
@@ -441,42 +474,27 @@ class CanLogAnalyzerMain(QMainWindow):
         min_sp = self.sp_filter_t_start.minimum()
         t_start_filter = self.sp_filter_t_start.value()
         t_end_filter = self.sp_filter_t_end.value()
-
         use_start = not (abs(t_start_filter - min_sp) < 1e-9)
         use_end = not (abs(t_end_filter - min_sp) < 1e-9)
-
         if use_start and use_end and (t_start_filter >= t_end_filter):
             return [], [], {}, "时间过滤区间非法：起始 >= 结束"
-
         ts_list = []
         val_list = []
-        raw_match_count = 0
-        raw_ts_sample = []
-        pat_enum = re.compile(r"^(.*?)\s*\(([\-+]?\d+\.?\d*)\)$")
         enum_mapping = dict()
-
+        pat_enum = re.compile(r"^(.*?)\s*\(([\-+]?\d+\.?\d*)\)$")
         for r in self.parsed_rows:
             if r.get("status") != "OK":
                 continue
             if r.get("msg_name") != msg_name or r.get("sig_name") != sig_name:
                 continue
-
-            raw_match_count += 1
-            try:
-                ts_raw = float(r["ts"])
-                raw_ts_sample.append(ts_raw)
-            except Exception:
-                pass
-
             try:
                 ts = float(r["ts"])
-            except (ValueError, TypeError, KeyError):
+            except Exception:
                 continue
             if use_start and ts < t_start_filter:
                 continue
             if use_end and ts > t_end_filter:
                 continue
-
             raw_val = r.get("phys_val")
             v = None
             try:
@@ -495,19 +513,6 @@ class CanLogAnalyzerMain(QMainWindow):
             if v is not None:
                 ts_list.append(ts)
                 val_list.append(v)
-
-        # 调试打印，正式版本可以注释
-        print("-"*60)
-        print(f"[DEBUG‑SIGNAL] {sig_full_name}")
-        print(f"  【原始命中行数(未时间过滤)】 raw_match_count = {raw_match_count}")
-        if raw_ts_sample:
-            print(f"  原始时间戳样本(前10): {raw_ts_sample[:10]}")
-            print(f"  原始时间范围: min={min(raw_ts_sample):.3f}, max={max(raw_ts_sample):.3f}")
-        print(f"  枚举映射: {enum_mapping}")
-        print(f"  过滤条件 -> use_start={use_start}, t_start={t_start_filter:.2f}; use_end={use_end}, t_end={t_end_filter:.2f}")
-        print(f"  【经过时间+类型过滤后有效采样】 valid_count = {len(ts_list)}")
-        print("-"*60)
-
         return ts_list, val_list, enum_mapping, ""
 
     def calc_selected_signals_stat(self):
@@ -515,16 +520,13 @@ class CanLogAnalyzerMain(QMainWindow):
         if not items:
             self._set_label_normal(self.label_sig_stat, "统计：未选中信号")
             return
-
         min_sp = self.sp_filter_t_start.minimum()
         f_start = self.sp_filter_t_start.value()
         f_end = self.sp_filter_t_end.value()
         overlap_ok, overlap_msg = self._check_filter_overlap(f_start, f_end)
-
         out_text = []
         if not overlap_ok:
             out_text.append(f"⚠️ {overlap_msg}")
-
         for item in items:
             sig = item.text()
             ts_list, val_list, enum_mapping, err_msg = self._get_filtered_signal_data(sig)
@@ -544,7 +546,6 @@ class CanLogAnalyzerMain(QMainWindow):
                 map_str = ", ".join([f"{k}({v})" for k, v in enum_mapping.items()])
                 line += f"\n    枚举映射：{map_str}"
             out_text.append(line)
-
         final_text = "\n".join(out_text)
         if not overlap_ok:
             self._set_label_red(self.label_sig_stat, final_text)
@@ -553,30 +554,56 @@ class CanLogAnalyzerMain(QMainWindow):
 
     def draw_multi_signal_curve(self):
         items = self.list_sig.selectedItems()
-        self.current_plot_lines = []
-        if not items:
-            self.canvas.axes.clear()
-            self.canvas.axes.grid(True, alpha=0.3)
-            self.canvas.draw()
-            return
-        self.canvas.axes.clear()
-        plotted_count = 0
+        self.current_sig_data = []
         for item in items:
             sig = item.text()
             ts_list, val_list, enum_mapping, err_msg = self._get_filtered_signal_data(sig)
-            if err_msg:
-                QMessageBox.warning(self, "区间错误", err_msg)
-                return
-            if not ts_list:
+            if err_msg or len(ts_list) == 0:
                 continue
-            self.canvas.axes.plot(ts_list, val_list, label=sig, linewidth=1.1)
-            self.current_plot_lines.append((sig, ts_list.copy(), val_list.copy()))
-            plotted_count += 1
-        self.canvas.axes.set_xlabel("相对时间戳 s")
-        self.canvas.axes.set_ylabel("物理值")
-        self.canvas.axes.grid(True, alpha=0.3)
-        if plotted_count > 0:
-            self.canvas.axes.legend(fontsize=8)
+            self.current_sig_data.append({"name": sig, "ts": ts_list, "val": val_list, "enum": enum_mapping})
+        fig = self.canvas.fig
+        fig.clear()
+        if len(self.current_sig_data) == 0:
+            ax = fig.add_subplot(111)
+            ax.grid(True, alpha=0.3)
+            self.canvas.draw()
+            return
+
+        if self.plot_mode == "stacked":
+            ax = fig.add_subplot(111)
+            for s in self.current_sig_data:
+                ax.plot(s["ts"], s["val"], label=s["name"], linewidth=1.1)
+            ax.set_xlabel("相对时间戳 s")
+            ax.set_ylabel("物理值")
+            ax.grid(True, alpha=0.3)
+            ax.legend(fontsize=8)
+        else:
+            n = len(self.current_sig_data)
+            gs = fig.add_gridspec(n, 1, hspace=0.3)
+            axes = []
+            for i, s in enumerate(self.current_sig_data):
+                ax = fig.add_subplot(gs[i, 0])
+                ax.plot(s["ts"], s["val"], label=s["name"], linewidth=1.1)
+                ax.set_ylabel(s["name"], fontsize=9)
+                ax.grid(True, alpha=0.3)
+                axes.append(ax)
+                if i != n - 1:
+                    ax.set_xticklabels([])
+            axes[-1].set_xlabel("相对时间戳 s")
+
+            def sync_xlim(event):
+                src_ax = event.inaxes
+                if src_ax is None:
+                    return
+                xlo, xhi = src_ax.get_xlim()
+                for a in axes:
+                    if a is not src_ax:
+                        a.set_xlim(xlo, xhi)
+                fig.canvas.draw_idle()
+
+            for a in axes:
+                a.callbacks.connect("xlim_changed", sync_xlim)
+
         self.canvas.draw()
         self.tab.setCurrentIndex(0)
 
@@ -585,7 +612,7 @@ class CanLogAnalyzerMain(QMainWindow):
         if not fp:
             return
         try:
-            self.canvas.figure.savefig(fp, dpi=150, bbox_inches="tight")
+            self.canvas.fig.savefig(fp, dpi=150, bbox_inches="tight")
             QMessageBox.information(self, "完成", f"图片已保存至：{fp}")
         except Exception as e:
             QMessageBox.critical(self, "错误", f"导出图片失败：{str(e)}")
