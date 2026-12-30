@@ -13,7 +13,7 @@ class MessagePeriodStatWindow(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("报文周期统计（周期 / 事件区分）")
-        self.resize(1150, 700)
+        self.resize(1250, 700)
 
         self.log_messages = []        # list[can.Message]
         self.db_map = {}              # ch -> (db_object, db_path)
@@ -64,9 +64,10 @@ class MessagePeriodStatWindow(QDialog):
         layout.addLayout(row2)
 
         self.table = QTableWidget()
-        self.table.setColumnCount(9)
+        # 新增发送ECU列
+        self.table.setColumnCount(10)
         self.table.setHorizontalHeaderLabels([
-            "CAN ID", "通道", "报文名称", "报文数量",
+            "CAN ID", "通道", "发送ECU", "报文名称", "报文数量",
             "平均间隔(ms)", "标准差(ms)", "抖动(%)",
             "判定类型", "参考周期(ms)"
         ])
@@ -82,21 +83,23 @@ class MessagePeriodStatWindow(QDialog):
         if db_map is not None:
             self.db_map = db_map
 
-    # ---------------- DBC 名称匹配 ----------------
-    def _lookup_msg_name(self, ch, arb_id, is_ext):
+    # ---------------- DBC 名称匹配，同时获取发送节点senders ----------------
+    def _lookup_msg_info(self, ch, arb_id, is_ext):
         if ch not in self.db_map:
-            return ""
+            return "", ""
         db, _ = self.db_map[ch]
         try:
             m = db.get_message_by_frame_id(arb_id, force_extended_id=is_ext)
-            return m.name
+            senders = ", ".join(m.senders) if m.senders else ""
+            return m.name, senders
         except Exception:
             pass
         try:
             m = db.get_message_by_frame_id(arb_id)
-            return m.name
+            senders = ", ".join(m.senders) if m.senders else ""
+            return m.name, senders
         except Exception:
-            return ""
+            return "", ""
 
     # ---------------- 统计 ----------------
     def run_stat(self):
@@ -120,10 +123,13 @@ class MessagePeriodStatWindow(QDialog):
             ts_arr = np.sort(np.array(ts_list, dtype=float))
             diffs = np.diff(ts_arr) * 1000.0   # ms
 
+            msg_name, sender_node = self._lookup_msg_info(ch, arb_id, is_ext)
+
             if len(diffs) < 3:
                 self.results.append({
                     "can_id": arb_id, "is_ext": is_ext, "ch": ch,
-                    "msg_name": self._lookup_msg_name(ch, arb_id, is_ext),
+                    "msg_name": msg_name,
+                    "sender": sender_node,
                     "count": len(ts_arr),
                     "avg": float("nan"), "std": float("nan"),
                     "jitter": float("nan"), "ref": float("nan"),
@@ -143,7 +149,8 @@ class MessagePeriodStatWindow(QDialog):
 
             self.results.append({
                 "can_id": arb_id, "is_ext": is_ext, "ch": ch,
-                "msg_name": self._lookup_msg_name(ch, arb_id, is_ext),
+                "msg_name": msg_name,
+                "sender": sender_node,
                 "count": len(ts_arr),
                 "avg": avg_dt, "std": std_dt,
                 "jitter": jitter, "ref": ref_period,
@@ -170,19 +177,21 @@ class MessagePeriodStatWindow(QDialog):
 
             id_text = f"0x{r['can_id']:08X}" if r["is_ext"] else f"0x{r['can_id']:03X}"
             name_text = r["msg_name"] if r["msg_name"] else "（DBC未匹配）"
+            sender_text = r["sender"] if r["sender"] else "—"
 
             def fmt(v, nd=2):
                 return "-" if (v is None or np.isnan(v)) else f"{v:.{nd}f}"
 
             self.table.setItem(row, 0, QTableWidgetItem(id_text))
             self.table.setItem(row, 1, QTableWidgetItem(str(r["ch"])))
-            self.table.setItem(row, 2, QTableWidgetItem(name_text))
-            self.table.setItem(row, 3, QTableWidgetItem(str(r["count"])))
-            self.table.setItem(row, 4, QTableWidgetItem(fmt(r["avg"])))
-            self.table.setItem(row, 5, QTableWidgetItem(fmt(r["std"])))
-            self.table.setItem(row, 6, QTableWidgetItem(fmt(r["jitter"], 2)))
-            self.table.setItem(row, 7, QTableWidgetItem(r["type"]))
-            self.table.setItem(row, 8, QTableWidgetItem(fmt(r["ref"])))
+            self.table.setItem(row, 2, QTableWidgetItem(sender_text))
+            self.table.setItem(row, 3, QTableWidgetItem(name_text))
+            self.table.setItem(row, 4, QTableWidgetItem(str(r["count"])))
+            self.table.setItem(row, 5, QTableWidgetItem(fmt(r["avg"])))
+            self.table.setItem(row, 6, QTableWidgetItem(fmt(r["std"])))
+            self.table.setItem(row, 7, QTableWidgetItem(fmt(r["jitter"], 2)))
+            self.table.setItem(row, 8, QTableWidgetItem(r["type"]))
+            self.table.setItem(row, 9, QTableWidgetItem(fmt(r["ref"])))
 
             color = None
             if r["type"] == "周期报文":
@@ -190,12 +199,12 @@ class MessagePeriodStatWindow(QDialog):
             elif r["type"] == "事件报文":
                 color = QColor(255, 244, 230)
             if color is not None:
-                for c in range(9):
+                for c in range(10):
                     self.table.item(row, c).setBackground(QBrush(color))
 
-            for c in (3,):
+            for c in (4,):
                 self.table.item(row, c).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            for c in (0, 1, 4, 5, 6, 8):
+            for c in (0, 1, 5, 6, 7, 9):
                 self.table.item(row, c).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
         self.table.setSortingEnabled(True)
