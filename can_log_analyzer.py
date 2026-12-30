@@ -19,9 +19,9 @@ import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT
 from matplotlib.widgets import Slider
-
 from period_stat_window import MessagePeriodStatWindow
 from signal_change_window import SignalChangeWindow
+from capl_generator_window import CaplGeneratorWindow
 
 plt.rcParams["font.sans-serif"] = ["SimHei", "Microsoft YaHei"]
 plt.rcParams["axes.unicode_minus"] = False
@@ -96,14 +96,12 @@ class PlotZoomDialog(QDialog):
             self.axes.append(ax)
             self.vlines.append(vl)
         self.axes[-1].set_xlabel("时间 s")
-
         slider_ax = self.fig.add_subplot(gs[n, 0])
         t_min = min(s["ts"][0] for s in self.sig_data_list if len(s["ts"]) > 0)
         t_max = max(s["ts"][-1] for s in self.sig_data_list if len(s["ts"]) > 0)
         self.slider = Slider(slider_ax, "对齐时间", t_min, t_max, valinit=(t_min + t_max) / 2)
         self.align_t = self.slider.val
         self.slider.on_changed(self.on_slider_change)
-
         self.info_text = self.fig.text(0.02, 0.98, "", va="top", fontsize=10)
         self._update_info()
         self.canvas.draw()
@@ -143,24 +141,22 @@ class CanLogAnalyzerMain(QMainWindow):
         self.setWindowTitle("CAN日志工具 - 主窗口")
         self.resize(1400, 900)
         self.config = load_config()
-
         self.db_map = dict()
         self.db_a = None
         self.db_b = None
         self.db_a_path = self.config.get("dbc_a_path", "")
         self.db_b_path = self.config.get("dbc_b_path", "")
-
         self.log1 = []
         self.log2 = []
         self.parse_sub_win = None
         self.parsed_rows = []
         self.parsed_t_min = None
         self.parsed_t_max = None
-
         self.plot_mode = "stacked"
         self.current_sig_data = []
         self.period_stat_win = None
         self.signal_change_win = None
+        self.capl_gen_win = None
 
         self._build_ui()
         self._restore_all_settings()
@@ -178,7 +174,6 @@ class CanLogAnalyzerMain(QMainWindow):
                 self.edt_dbc_b.setText(self.db_b_path)
             except Exception:
                 self.db_b_path = ""
-
         bind_dict = self.config.get("channel_bind", {})
         for ch_str, db_tag in bind_dict.items():
             ch = int(ch_str)
@@ -187,7 +182,6 @@ class CanLogAnalyzerMain(QMainWindow):
             elif db_tag == "B" and self.db_b is not None:
                 self.db_map[ch] = (self.db_b, self.db_b_path)
         self.sync_dbmap_to_subwindow()
-
         self.edt_log1.setText(self.config.get("log1_path", ""))
         self.edt_log2.setText(self.config.get("log2_path", ""))
         self.sp_filter_t_start.setValue(self.config.get("filter_t_start", 0.0))
@@ -215,7 +209,6 @@ class CanLogAnalyzerMain(QMainWindow):
         main_layout = QVBoxLayout(central)
         main_layout.setSpacing(6)
         main_layout.setContentsMargins(8, 8, 8, 8)
-
         grp_dbc = QGroupBox("DBC 与通道绑定")
         lay_dbc = QFormLayout(grp_dbc)
         lay_dbc.setSpacing(4)
@@ -238,7 +231,6 @@ class CanLogAnalyzerMain(QMainWindow):
         lay_dbc.addRow("目标DBC库", self.cbo_target_db)
         lay_dbc.addRow("", btn_bind)
         main_layout.addWidget(grp_dbc, stretch=0)
-
         grp_log = QGroupBox("日志加载")
         lay_log = QVBoxLayout(grp_log)
         lay_log.setSpacing(4)
@@ -269,10 +261,13 @@ class CanLogAnalyzerMain(QMainWindow):
         btn_period_stat.clicked.connect(self.open_period_stat_window)
         btn_sig_change = QPushButton("信号变更点分析")
         btn_sig_change.clicked.connect(self.open_signal_change_window)
+        btn_capl_gen = QPushButton("CAPL脚本生成")
+        btn_capl_gen.clicked.connect(self.open_capl_generator_window)
 
         h_btn.addWidget(btn_fetch_data_top)
         h_btn.addWidget(btn_period_stat)
         h_btn.addWidget(btn_sig_change)
+        h_btn.addWidget(btn_capl_gen)
         h_btn.addStretch()
         h_btn.addWidget(btn_open_parser)
         main_layout.addLayout(h_btn)
@@ -280,7 +275,6 @@ class CanLogAnalyzerMain(QMainWindow):
         grp_stat_plot = QGroupBox("信号统计与绘图（使用解析窗口的数据）")
         lay_stat = QVBoxLayout(grp_stat_plot)
         lay_stat.setSpacing(5)
-
         h_row0 = QHBoxLayout()
         self.radio_stack = QRadioButton("层叠绘图")
         self.radio_sep = QRadioButton("分图对齐绘图")
@@ -294,7 +288,6 @@ class CanLogAnalyzerMain(QMainWindow):
         h_row0.addWidget(self.radio_sep)
         h_row0.addStretch()
         lay_stat.addLayout(h_row0)
-
         h_row1 = QHBoxLayout()
         h_row1.addWidget(QLabel("多选信号(Ctrl/Shift):"))
         self.list_sig = QListWidget()
@@ -304,7 +297,6 @@ class CanLogAnalyzerMain(QMainWindow):
         self.list_sig.itemSelectionChanged.connect(self.on_sel_changed)
         h_row1.addWidget(self.list_sig)
         lay_stat.addLayout(h_row1)
-
         h_row2 = QHBoxLayout()
         h_row2.addWidget(QLabel("统计/绘图时间过滤：起始(s)"))
         self.sp_filter_t_start = QDoubleSpinBox()
@@ -316,7 +308,6 @@ class CanLogAnalyzerMain(QMainWindow):
         self.sp_filter_t_end.setMinimum(0.0)
         self.sp_filter_t_end.setSpecialValueText("不限")
         h_row2.addWidget(self.sp_filter_t_end)
-
         btn_save_fig = QPushButton("导出图表图片")
         btn_save_fig.clicked.connect(self.export_figure_image)
         btn_pop_zoom = QPushButton("弹窗放大绘图")
@@ -325,18 +316,15 @@ class CanLogAnalyzerMain(QMainWindow):
         h_row2.addWidget(btn_save_fig)
         h_row2.addWidget(btn_pop_zoom)
         lay_stat.addLayout(h_row2)
-
         self.label_time_range = QLabel("数据时间范围：暂无")
         lay_stat.addWidget(self.label_time_range)
         self.label_sig_stat = QLabel("统计：暂无数据，请先加载解析结果")
         lay_stat.addWidget(self.label_sig_stat)
         main_layout.addWidget(grp_stat_plot, stretch=0)
-
         self.tab = QTabWidget()
         self.canvas = MplCanvas()
         self.tab.addTab(self.canvas, "绘图")
         main_layout.addWidget(self.tab, stretch=10)
-
         self.sp_filter_t_start.valueChanged.connect(self._save_current_config)
         self.sp_filter_t_end.valueChanged.connect(self._save_current_config)
 
@@ -449,6 +437,14 @@ class CanLogAnalyzerMain(QMainWindow):
         self.signal_change_win.show()
         self.signal_change_win.raise_()
         self.signal_change_win.activateWindow()
+
+    def open_capl_generator_window(self):
+        """打开CAPL脚本生成窗口，传入当前db_map"""
+        if self.capl_gen_win is None or not self.capl_gen_win.isVisible():
+            self.capl_gen_win = CaplGeneratorWindow(self, db_map=self.db_map)
+        self.capl_gen_win.show()
+        self.capl_gen_win.raise_()
+        self.capl_gen_win.activateWindow()
 
     def fetch_parse_result_from_subwin(self):
         if self.parse_sub_win is None or not self.parse_sub_win.isVisible():
@@ -596,7 +592,6 @@ class CanLogAnalyzerMain(QMainWindow):
             ax.grid(True, alpha=0.3)
             self.canvas.draw()
             return
-
         if self.plot_mode == "stacked":
             ax = fig.add_subplot(111)
             for s in self.current_sig_data:
@@ -628,7 +623,6 @@ class CanLogAnalyzerMain(QMainWindow):
 
             for a in axes:
                 a.callbacks.connect("xlim_changed", sync_xlim)
-
         self.canvas.draw()
         self.tab.setCurrentIndex(0)
 
